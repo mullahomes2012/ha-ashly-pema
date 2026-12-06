@@ -4,13 +4,11 @@ from __future__ import annotations
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .coordinator import PemaCoordinator
 from .entity import PemaEntity
-from .protocol import PemaError
 
 
 async def async_setup_entry(
@@ -29,10 +27,11 @@ class PemaAllButton(PemaEntity, ButtonEntity):
         self._attr_unique_id = f"{self._mac}_{'mute' if mute else 'unmute'}_all"
 
     async def async_press(self) -> None:
-        try:
-            await self.coordinator.client.set_all_output_mutes(self._mute)
-        except PemaError as err:
-            raise HomeAssistantError(f"Could not change mutes: {err}") from err
+        await self.coordinator.run(
+            "Mute all" if self._mute else "Unmute all",
+            self.coordinator.client.set_all_output_mutes(self._mute),
+        )
         for ch in range(self.coordinator.client.channels):
-            self.coordinator.set_local_mute(ch, self._mute)
+            self.coordinator.data.output_mutes[ch] = self._mute
+        self.coordinator.async_update_listeners()
         await self.coordinator.async_request_refresh()

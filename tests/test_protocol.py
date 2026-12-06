@@ -25,6 +25,10 @@ class FakePema(asyncio.DatagramProtocol):
         self.password = password
         self.mac = p.mac_to_bytes(MAC)
         self.drop_next = 0
+        self.atten = {ch: [6, 0, 0, 0] for ch in range(8)}
+        self.temp_raw = {ch: 870 for ch in range(8)}  # ~80 degC
+        # mixer[out][in] = [gain_raw, flags]; 1->1 routed at 0 dB, everything else muted
+        self.mixer = {o: {i: [8192, 0 if i == o else 1] for i in range(8)} for o in range(8)}
 
     def connection_made(self, transport):
         self.t = transport
@@ -47,6 +51,16 @@ class FakePema(asyncio.DatagramProtocol):
                     out.append(p.opt(oid, b"Ashly 1".ljust(20, b"\x00")))
                 elif oid == p.OPT_DEVICE_INFO:
                     out.append(p.opt(oid, bytes([7, 2, 3, 0, 0])))
+                elif oid == p.OPT_ATTENUATION:
+                    out.append(p.opt(oid, bytes([d[0], d[1], *self.atten[d[1]]])))
+                elif oid == p.OPT_METER_TEMP:
+                    out.append(p.opt(oid, bytes([d[0], d[1]]) + self.temp_raw[d[1]].to_bytes(2, "big")))
+                elif oid == p.OPT_DSP_FUNC_PARAMS and d[2] == p.FUNC_MIXER_X_IN:
+                    body = b"".join(
+                        self.mixer[d[1]][i][0].to_bytes(2, "big") + bytes([self.mixer[d[1]][i][1]])
+                        for i in range(8)
+                    )
+                    out.append(p.opt(oid, bytes([d[0], d[1], d[2]]) + body))
             reply = p.HDR_GET + self.mac + bytes([1, 0, 0, 0]) + b"".join(out) + b"\xff"
             self.t.sendto(reply, addr)
         elif data[:4] == p.HDR_SET:
@@ -57,6 +71,21 @@ class FakePema(asyncio.DatagramProtocol):
                 for oid, d in p.parse_options(data[30:]):
                     if oid == p.OPT_MUTE and d[0] == p.CH_OUTPUT:
                         self.mutes[d[1]] = bool(d[2])
+                    elif oid == p.OPT_ATTENUATION:
+                        self.atten[d[1]] = list(d[2:6])
+                    elif oid == p.OPT_DSP_FUNC_PARAMS and d[2] == p.FUNC_MIXER_MUTE:
+                        mute = int.from_bytes(d[3:7], "big")
+                        unmute = int.from_bytes(d[7:11], "big")
+                        for i in range(8):
+                            if mute >> i & 1:
+                                self.mixer[d[1]][i][1] |= 1
+                            if unmute >> i & 1:
+                                self.mixer[d[1]][i][1] &= ~1
+                    elif oid == p.OPT_DSP_FUNC_PARAMS and d[2] == p.FUNC_MIXER_GAIN:
+                        mask = int.from_bytes(d[3:7], "big")
+                        for i in range(8):
+                            if mask >> i & 1:
+                                self.mixer[d[1]][i][0] = int.from_bytes(d[7:9], "big")
             hdr = bytearray(data[:30])
             hdr[28] = 1 if ok else 2
             self.t.sendto(bytes(hdr), addr)
@@ -128,4 +157,33 @@ async def test_timeout_when_no_amp():
     c = p.PemaClient("127.0.0.1", MAC, port=9, timeout=0.1, retries=1)
     with pytest.raises(p.PemaTimeout):
         await c.get_output_mutes()
+    await c.close()
+
+
+def test_level_encoding():
+    assert p.db_to_mix(-6.3) == 0x1FC1  # example from the Ashly spec
+    assert p.mix_to_db(0x1FC1) == -6.3
+    assert p.db_to_mix(None) == 0 and p.mix_to_db(0) is None
+
+
+async def test_levels_temps_and_matrix(fake):
+    proto, port = fake
+    c = client(port)
+    att = await c.get_attenuators()
+    assert att[0].level_db == -6
+    proto.atten[0][1] = 1  # polarity inverted: must survive a level change
+    await c.set_attenuation(0, -12)
+    assert proto.atten[0] == [12, 1, 0, 0]
+    await c.set_attenuation(0, None)
+    assert proto.atten[0][0] == 255
+    temps = await c.get_temps()
+    assert temps[0] == pytest.approx(80.0, abs=0.1)
+    mix = await c.get_mixer()
+    assert mix[0][0].routed and not mix[5][1].routed
+    await c.set_crosspoint_mute(5, 1, False)
+    assert (await c.get_mixer())[5][1].routed
+    await c.set_crosspoint_gain(5, 1, -6.3)
+    assert proto.mixer[5][1][0] == 0x1FC1
+    await c.set_crosspoint_mute(5, 1, True)
+    assert not (await c.get_mixer())[5][1].routed
     await c.close()

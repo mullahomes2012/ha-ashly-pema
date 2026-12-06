@@ -94,3 +94,84 @@ async def test_config_flow_no_answer(hass: HomeAssistant):
             {"host": "127.0.0.1", "name": "", "mac": MAC, "username": "admin", "password": "x"},
         )
     assert result["errors"] == {"base": "cannot_connect"}
+
+
+def _entry(amp, **options):
+    return MockConfigEntry(
+        domain=DOMAIN,
+        title="Amp 1",
+        unique_id="0014aa000001",
+        data={"host": "127.0.0.1", "mac": MAC, "username": "admin", "password": "secret", "port": amp.port},
+        options=options,
+    )
+
+
+async def test_levels_temps_matrix(hass: HomeAssistant, amp):
+    entry = _entry(amp, matrix=True)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    lvl = "number.amp_1_ch_1_main_hall_front_level"
+    assert hass.states.get(lvl).state in ("-6", "-6.0")
+    await hass.services.async_call("number", "set_value", {"entity_id": lvl, "value": -20}, blocking=True)
+    assert amp.atten[0][0] == 20
+    assert hass.states.get(lvl).state in ("-20", "-20.0")
+
+    t = hass.states.get("sensor.amp_1_ch_1_main_hall_front_temperature")
+    assert float(t.state) == pytest.approx(80.0, abs=0.1)
+
+    xp = "switch.amp_1_matrix_in_2_main_hall_front_ch_6"
+    print([s for s in hass.states.async_entity_ids("switch") if "matrix" in s][:10])
+    assert hass.states.get(xp).state == "off"
+    await hass.services.async_call("switch", "turn_on", {"entity_id": xp}, blocking=True)
+    assert amp.mixer[5][1][1] & 1 == 0
+    assert hass.states.get(xp).state == "on"
+    await hass.services.async_call("switch", "turn_off", {"entity_id": xp}, blocking=True)
+    assert amp.mixer[5][1][1] & 1 == 1
+    assert len([s for s in hass.states.async_entity_ids("switch") if "matrix" in s]) == 64
+
+
+async def test_matrix_hidden_by_default(hass: HomeAssistant, amp):
+    entry = _entry(amp)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not [s for s in hass.states.async_entity_ids("switch") if "matrix" in s]
+
+
+async def test_reconfigure_and_reauth(hass: HomeAssistant, amp):
+    entry = _entry(amp)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    # Password changed on the amp: the next change is refused and HA asks for a new login
+    amp.password = "newpw"
+    with pytest.raises(Exception):
+        await hass.services.async_call(
+            "switch", "turn_on", {"entity_id": "switch.amp_1_ch_1_main_hall_front_mute"}, blocking=True
+        )
+    await hass.async_block_till_done()
+    flows = hass.config_entries.flow.async_progress()
+    assert any(f["context"]["source"] == "reauth" for f in flows)
+    flow = next(f for f in flows if f["context"]["source"] == "reauth")
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"username": "admin", "password": "wrong"}
+    )
+    assert result["errors"] == {"base": "invalid_auth"}
+    result = await hass.config_entries.flow.async_configure(
+        flow["flow_id"], {"username": "admin", "password": "newpw"}
+    )
+    assert result["reason"] == "reauth_successful"
+    assert entry.data["password"] == "newpw"
+    await hass.async_block_till_done()
+
+    # Reconfigure: blank password keeps the saved one
+    result = await entry.start_reconfigure_flow(hass)
+    assert result["step_id"] == "reconfigure"
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": "127.0.0.1", "mac": MAC, "username": "admin", "password": ""}
+    )
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data["password"] == "newpw"

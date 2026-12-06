@@ -9,6 +9,7 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from .const import (
     CONF_CHANNELS,
     CONF_MAC,
+    CONF_MATRIX,
     CONF_SCAN_INTERVAL,
     DEFAULT_CHANNELS,
     DEFAULT_SCAN_INTERVAL,
@@ -29,8 +30,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         channels=data.get(CONF_CHANNELS, DEFAULT_CHANNELS),
         port=data.get(CONF_PORT, PORT),
     )
-    interval = entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
-    coordinator = PemaCoordinator(hass, client, entry.title, interval)
+    coordinator = PemaCoordinator(
+        hass,
+        entry,
+        client,
+        entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+        entry.options.get(CONF_MATRIX, False),
+    )
     try:
         await coordinator.async_config_entry_first_refresh()
     except Exception as err:

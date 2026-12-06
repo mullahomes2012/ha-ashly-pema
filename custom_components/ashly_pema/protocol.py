@@ -25,6 +25,16 @@ END_OPT = 0xFF
 
 OPT_MUTE = 0x02
 OPT_CHANNEL_NAME = 0x04
+OPT_ATTENUATION = 0x09
+OPT_METER_TEMP = 0x42
+OPT_DSP_FUNC_PARAMS = 0x81
+FUNC_MIXER_X_IN = 0x13
+FUNC_MIXER_MUTE = 0x74
+FUNC_MIXER_GAIN = 0x75
+
+ATTEN_MAX_DB = 40  # 0..40 = 0..-40 dB; anything above means "off"
+TEMP_FULL_SCALE = 94.0  # 1023 counts = 94 degC
+MIX_GAIN_OFF = 0
 OPT_DEVICE_NAME = 0x6E
 OPT_DEVICE_INFO = 0x71
 
@@ -110,10 +120,50 @@ def parse_options(payload: bytes) -> list[tuple[int, bytes]]:
     return out
 
 
+def db_to_mix(db: float | None) -> int:
+    """Mixer level: (dB x 10) + 8192, -50..+12 dB. None = off."""
+    if db is None or db < -50:
+        return MIX_GAIN_OFF
+    return int(round(min(db, 12.0) * 10)) + 8192
+
+
+def mix_to_db(raw: int) -> float | None:
+    if raw == MIX_GAIN_OFF or raw < 7692:
+        return None
+    return round((raw - 8192) / 10, 1)
+
+
+@dataclass
+class Attenuator:
+    atten: int  # 0..40 dB down, >40 = off
+    polarity: int
+    link_group: int
+    offset: int
+
+    @property
+    def level_db(self) -> int | None:
+        return None if self.atten > ATTEN_MAX_DB else -self.atten
+
+
+@dataclass
+class Crosspoint:
+    gain_db: float | None  # None = off
+    muted: bool
+    enabled: bool = True
+
+    @property
+    def routed(self) -> bool:
+        return self.enabled and not self.muted and self.gain_db is not None
+
+
 @dataclass
 class PemaState:
     output_mutes: dict[int, bool] = field(default_factory=dict)  # 0-based channel -> muted
     output_names: dict[int, str] = field(default_factory=dict)
+    input_names: dict[int, str] = field(default_factory=dict)
+    attenuators: dict[int, Attenuator] = field(default_factory=dict)
+    temps: dict[int, float] = field(default_factory=dict)  # degC
+    mixer: dict[int, dict[int, Crosspoint]] = field(default_factory=dict)  # out -> in -> xp
     device_name: str | None = None
     firmware: str | None = None
 
@@ -249,10 +299,90 @@ class PemaClient:
             [opt(OPT_MUTE, bytes([CH_OUTPUT, ch, 1 if muted else 0])) for ch in range(self.channels)]
         )
 
-    async def read_state(self, with_names: bool = True) -> PemaState:
+    async def get_names(self, ch_type: int) -> dict[int, str]:
+        opts = [opt(OPT_CHANNEL_NAME, bytes([ch_type, ch])) for ch in range(self.channels)]
+        result: dict[int, str] = {}
+        for opt_id, data in await self.get(opts):
+            if opt_id == OPT_CHANNEL_NAME and len(data) >= 2 and data[0] == ch_type:
+                result[data[1]] = data[2:22].split(b"\x00", 1)[0].decode("ascii", "ignore").strip()
+        return result
+
+    async def get_attenuators(self) -> dict[int, Attenuator]:
+        opts = [opt(OPT_ATTENUATION, bytes([CH_OUTPUT, ch])) for ch in range(self.channels)]
+        result: dict[int, Attenuator] = {}
+        for opt_id, data in await self.get(opts):
+            if opt_id == OPT_ATTENUATION and len(data) >= 6:
+                result[data[1]] = Attenuator(data[2], data[3], data[4], data[5])
+        return result
+
+    async def set_attenuation(self, channel: int, level_db: int | None) -> Attenuator:
+        """Set the software attenuator (0 to -40 dB, None = off), keeping polarity/link."""
+        current = (await self.get_attenuators()).get(channel) or Attenuator(0, 0, 0, 0)
+        atten = 255 if level_db is None else max(0, min(ATTEN_MAX_DB, -int(round(level_db))))
+        new = Attenuator(atten, current.polarity, current.link_group, current.offset)
+        await self.set(
+            [opt(OPT_ATTENUATION, bytes([CH_OUTPUT, channel, new.atten, new.polarity, new.link_group, new.offset]))]
+        )
+        return new
+
+    async def get_temps(self) -> dict[int, float]:
+        opts = [opt(OPT_METER_TEMP, bytes([CH_OUTPUT, ch])) for ch in range(self.channels)]
+        result: dict[int, float] = {}
+        for opt_id, data in await self.get(opts):
+            if opt_id == OPT_METER_TEMP and len(data) >= 4:
+                raw = struct.unpack(">H", data[2:4])[0] & 0x3FF
+                result[data[1]] = round(raw * TEMP_FULL_SCALE / 1023, 1)
+        return result
+
+    async def get_mixer(self) -> dict[int, dict[int, Crosspoint]]:
+        """Read every output's input mixer. Outputs without a mixer are left out."""
+        opts = [
+            opt(OPT_DSP_FUNC_PARAMS, bytes([CH_OUTPUT, ch, FUNC_MIXER_X_IN]))
+            for ch in range(self.channels)
+        ]
+        result: dict[int, dict[int, Crosspoint]] = {}
+        for opt_id, data in await self.get(opts):
+            if opt_id != OPT_DSP_FUNC_PARAMS or len(data) < 3 or data[2] != FUNC_MIXER_X_IN:
+                continue
+            body = data[3:]
+            row: dict[int, Crosspoint] = {}
+            for inp in range(min(self.channels, len(body) // 3)):
+                raw = struct.unpack(">H", body[inp * 3 : inp * 3 + 2])[0]
+                flags = body[inp * 3 + 2]
+                row[inp] = Crosspoint(mix_to_db(raw), bool(flags & 0x01), not flags & 0x02)
+            if row:
+                result[data[1]] = row
+        return result
+
+    async def set_crosspoint_mute(self, output: int, inp: int, muted: bool) -> None:
+        mask = struct.pack(">I", 1 << inp)
+        zero = b"\x00\x00\x00\x00"
+        payload = bytes([CH_OUTPUT, output, FUNC_MIXER_MUTE]) + (mask + zero if muted else zero + mask)
+        await self.set([opt(OPT_DSP_FUNC_PARAMS, payload)])
+
+    async def set_crosspoint_gain(self, output: int, inp: int, gain_db: float | None) -> None:
+        payload = (
+            bytes([CH_OUTPUT, output, FUNC_MIXER_GAIN])
+            + struct.pack(">I", 1 << inp)
+            + struct.pack(">H", db_to_mix(gain_db))
+        )
+        await self.set([opt(OPT_DSP_FUNC_PARAMS, payload)])
+
+    async def read_state(self, with_names: bool = True, with_mixer: bool = False) -> PemaState:
         state = PemaState(output_mutes=await self.get_output_mutes())
+        state.attenuators = await self.get_attenuators()
+        try:
+            state.temps = await self.get_temps()
+        except PemaTimeout:
+            raise
+        except Exception as err:  # noqa: BLE001 - meters are a nice-to-have
+            _LOGGER.debug("Temperature read failed: %s", err)
         if with_names:
             state.output_names = await self.get_output_names()
+            if with_mixer:
+                state.input_names = await self.get_names(CH_INPUT)
+        if with_mixer:
+            state.mixer = await self.get_mixer()
         return state
 
 
