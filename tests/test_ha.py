@@ -175,3 +175,22 @@ async def test_reconfigure_and_reauth(hass: HomeAssistant, amp):
     )
     assert result["reason"] == "reconfigure_successful"
     assert entry.data["password"] == "newpw"
+
+
+async def test_matrix_on_amp_without_dsp_keeps_mutes(hass: HomeAssistant, amp):
+    amp.no_mixer = True
+    entry = _entry(amp, matrix=True)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    mute = "switch.amp_1_ch_1_main_hall_front_mute"
+    assert hass.states.get(mute).state == "off"
+    assert hass.states.get("switch.amp_1_matrix_in_1_main_hall_front_ch_1_main_hall_front").state == "unavailable"
+    asks = amp.mixer_asks
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert amp.mixer_asks == asks  # backed off, not asking every poll
+    assert hass.states.get(mute).state == "off"
+    await hass.services.async_call("switch", "turn_on", {"entity_id": mute}, blocking=True)
+    assert amp.mutes[0] is True

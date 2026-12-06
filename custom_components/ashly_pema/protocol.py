@@ -218,15 +218,16 @@ class PemaClient:
             self._transport.close()
             self._transport = None
 
-    async def _exchange(self, packet: bytes, header: bytes) -> bytes:
+    async def _exchange(self, packet: bytes, header: bytes, retries: int | None = None) -> bytes:
         """Send a packet and wait for a reply starting with header (UDP, so retry)."""
+        retries = self.retries if retries is None else retries
         async with self._lock:
             await self._ensure()
             assert self._proto is not None and self._transport is not None
             while not self._proto.queue.empty():  # drop anything stale
                 self._proto.queue.get_nowait()
             last: Exception | None = None
-            for attempt in range(self.retries + 1):
+            for attempt in range(retries + 1):
                 self._transport.sendto(packet)
                 try:
                     loop = asyncio.get_running_loop()
@@ -243,8 +244,8 @@ class PemaClient:
                     _LOGGER.debug("No reply from %s (attempt %s)", self.host, attempt + 1)
             raise PemaTimeout(f"No reply from Pema at {self.host}") from last
 
-    async def get(self, options: list[bytes]) -> list[tuple[int, bytes]]:
-        reply = await self._exchange(build_get(self.mac, options), HDR_GET)
+    async def get(self, options: list[bytes], retries: int | None = None) -> list[tuple[int, bytes]]:
+        reply = await self._exchange(build_get(self.mac, options), HDR_GET, retries)
         return parse_options(reply[14:])
 
     async def set(self, options: list[bytes]) -> None:
@@ -334,14 +335,14 @@ class PemaClient:
                 result[data[1]] = round(raw * TEMP_FULL_SCALE / 1023, 1)
         return result
 
-    async def get_mixer(self) -> dict[int, dict[int, Crosspoint]]:
+    async def get_mixer(self, retries: int | None = None) -> dict[int, dict[int, Crosspoint]]:
         """Read every output's input mixer. Outputs without a mixer are left out."""
         opts = [
             opt(OPT_DSP_FUNC_PARAMS, bytes([CH_OUTPUT, ch, FUNC_MIXER_X_IN]))
             for ch in range(self.channels)
         ]
         result: dict[int, dict[int, Crosspoint]] = {}
-        for opt_id, data in await self.get(opts):
+        for opt_id, data in await self.get(opts, retries):
             if opt_id != OPT_DSP_FUNC_PARAMS or len(data) < 3 or data[2] != FUNC_MIXER_X_IN:
                 continue
             body = data[3:]

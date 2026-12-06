@@ -25,6 +25,8 @@ class FakePema(asyncio.DatagramProtocol):
         self.password = password
         self.mac = p.mac_to_bytes(MAC)
         self.drop_next = 0
+        self.no_mixer = False
+        self.mixer_asks = 0
         self.atten = {ch: [6, 0, 0, 0] for ch in range(8)}
         self.temp_raw = {ch: 870 for ch in range(8)}  # ~80 degC
         # mixer[out][in] = [gain_raw, flags]; 1->1 routed at 0 dB, everything else muted
@@ -40,6 +42,9 @@ class FakePema(asyncio.DatagramProtocol):
         if data[4:10] != self.mac:
             return
         if data[:4] == p.HDR_GET:
+            if self.no_mixer and any(o == p.OPT_DSP_FUNC_PARAMS for o, _ in p.parse_options(data[14:])):
+                self.mixer_asks += 1
+                return  # DSP off: the amp ignores mixer reads completely
             out = []
             for oid, d in p.parse_options(data[14:]):
                 if oid == p.OPT_MUTE:
