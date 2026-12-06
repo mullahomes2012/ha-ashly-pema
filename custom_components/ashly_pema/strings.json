@@ -1,0 +1,35 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add an Ashly Pema amplifier",
+        "description": "Enter the amp's IP address and its admin login from Protea ne (Security tab). The MAC address is filled in automatically if Home Assistant can find it; otherwise copy it from Protea's Network Properties tab.",
+        "data": {
+          "host": "IP address",
+          "name": "Name (optional, e.g. Amp 1)",
+          "mac": "MAC address (optional)",
+          "username": "User name",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "The amp did not answer. Check the IP address and MAC address, and that Home Assistant can reach UDP port 3100.",
+      "mac_needed": "Couldn't find the MAC address automatically. Please type it in (Protea ne > Network Properties).",
+      "bad_mac": "That doesn't look like a MAC address (e.g. 00:14:AA:12:34:56)."
+    },
+    "abort": {
+      "already_configured": "This amp is already set up."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Pema options",
+        "data": {
+          "scan_interval": "How often to check the amp (seconds)"
+        }
+      }
+    }
+  }
+}

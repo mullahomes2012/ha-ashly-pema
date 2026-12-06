@@ -1,0 +1,14 @@
+{
+  "domain": "ashly_pema",
+  "name": "Ashly Pema",
+  "codeowners": [
+    "@mullahomes2012"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/mullahomes2012/ha-ashly-pema",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "requirements": [],
+  "version": "0.1.0",
+  "issue_tracker": "https://github.com/mullahomes2012/ha-ashly-pema/issues"
+}
